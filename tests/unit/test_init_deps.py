@@ -336,6 +336,25 @@ class TestObservableInInitSeq(unittest.TestCase):
         self.assertIn('Vks_y', init_seq_flat,
                       "Observable Vks_y should appear in init_seq")
 
+    def test_adjusted_observable_limit_precedes_dependent_init(self):
+        """A downstream initial value must see an Observable's adjusted limit."""
+        import andes
+
+        ss = andes.load(andes.get_case('ieee14/ieee14_esst4b.xlsx'),
+                        no_output=True, default_config=True)
+        exc = ss.ESST4B
+        # Exercise the general auto-adjustment path even when this model
+        # disables adjustment of VBMAX by default.
+        exc.VB.lim.allow_adjust = True
+        exc.set('VBMAX', 1, 3.0, base='device')
+
+        ss.PFlow.run()
+        ss.TDS.init()
+
+        self.assertTrue(ss.TDS.test_ok)
+        self.assertGreater(exc.VBMAX.v[0], 3.0)
+        np.testing.assert_allclose(exc.PI2_y.v, exc.vf0.v / exc.VB_y.v)
+
 
 if __name__ == '__main__':
     unittest.main()

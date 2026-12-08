@@ -1361,6 +1361,39 @@ class Model:
             computation.  Pass 1 uses False (defaults drive), pass 2 uses True.
         """
 
+        # Observable expressions are inlined into other initializers.  Evaluate
+        # their discrete inputs when a dependent initializer first uses a flag,
+        # rather than waiting until the Observable's own init_seq entry.
+        flag_discretes = {}
+        evaluated = set()
+        if eval_discrete:
+            for d in self.discrete.values():
+                for flag in d.get_names():
+                    flag_discretes[flag] = d
+
+        def eval_once(d):
+            if d in evaluated:
+                return
+            _eval_discrete(d, self.config.allow_adjust,
+                           self.config.adjust_lower, self.config.adjust_upper)
+            evaluated.add(d)
+
+        def eval_from_args(args):
+            for arg in args:
+                d = flag_discretes.get(arg)
+                if d is not None:
+                    eval_once(d)
+
+        def eval_for_var(instance):
+            if not eval_discrete:
+                return
+            eval_from_args(self.calls.ia_args.get(instance.name, ()))
+            if instance.discrete is not None:
+                dlist = (instance.discrete if isinstance(instance.discrete, (list, tuple, set))
+                         else (instance.discrete,))
+                for d in dlist:
+                    eval_once(d)
+
         for name in self.calls.init_seq:
             # --- Single variable ---
             if isinstance(name, str):
@@ -1371,8 +1404,7 @@ class Model:
                 if eval_discrete and instance.discrete is not None:
                     _log_init_debug(debug_flag, "%s: evaluate discrete <%s>",
                                     name, instance.discrete)
-                    _eval_discrete(instance, self.config.allow_adjust,
-                                   self.config.adjust_lower, self.config.adjust_upper)
+                eval_for_var(instance)
 
                 # Observable: compute from e_str assignment
                 if name in self.observables:
@@ -1416,6 +1448,8 @@ class Model:
 
                 # Iterative solve
                 if name in self.calls.ii:
+                    if eval_discrete:
+                        eval_from_args(self.calls.ii_args.get(name, ()))
                     _log_init_debug(debug_flag,
                                     "\n%s: entering <%s> iterative init",
                                     self.class_name, pprint.pformat(name))
@@ -1432,9 +1466,7 @@ class Model:
                 for vv in name:
                     instance = self.__dict__[vv]
 
-                    if eval_discrete and instance.discrete is not None:
-                        _eval_discrete(instance, self.config.allow_adjust,
-                                       self.config.adjust_lower, self.config.adjust_upper)
+                    eval_for_var(instance)
 
                     if instance.v_str is not None and vv in self.calls.ia:
                         _log_init_debug(debug_flag, "%s: v_str = %s", vv, instance.v_str)
@@ -1446,6 +1478,9 @@ class Model:
                             _log_init_debug(debug_flag, pprint.pformat(arg_print))
 
                         instance.v[:] = self.calls.ia[vv](*self.ia_args[vv])
+
+                if eval_discrete:
+                    eval_from_args(self.calls.ii_args.get('_'.join(name), ()))
 
                 _log_init_debug(debug_flag,
                                 "\n%s: entering <%s> iterative init",
@@ -1565,8 +1600,8 @@ def _eval_discrete(instance, allow_adjust=True,
 
     Parameters
     ----------
-    instance : BaseVar
-        instance of a variable
+    instance : BaseVar or Discrete
+        Variable with discrete components, or one discrete component.
     allow_adjust : bool, optional
         True to enable overall adjustment
     adjust_lower : bool, optional
@@ -1576,7 +1611,9 @@ def _eval_discrete(instance, allow_adjust=True,
 
     """
 
-    if not isinstance(instance.discrete, (list, tuple, set)):
+    if isinstance(instance, Discrete):
+        dlist = (instance,)
+    elif not isinstance(instance.discrete, (list, tuple, set)):
         dlist = (instance.discrete,)
     else:
         dlist = instance.discrete
