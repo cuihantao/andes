@@ -211,6 +211,7 @@ class ESST3AModel(ExcBase):
                               upper=self.VBMAX,
                               lower=self.VBMIN,
                               no_lower=True,
+                              allow_adjust=False,
                               info='VB with limiter',
                               )
 
