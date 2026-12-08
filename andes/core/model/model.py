@@ -1369,9 +1369,28 @@ class Model:
         initialized = set()
         local_vars = set(self.cache.all_vars) | set(self.observables)
         if eval_discrete:
+            self._init_unresolved_services = set()
+        if eval_discrete:
             for d in self.discrete.values():
                 for flag in d.get_names():
                     flag_discretes[flag] = d
+
+        def refresh_service(name, visiting=None):
+            service = self.services_var.get(name)
+            if service is None or service.v_numeric is not None or name not in self.calls.s:
+                return False
+            visiting = set() if visiting is None else visiting
+            if name in visiting:
+                return False
+            visiting.add(name)
+            for arg in self.calls.s_args[name]:
+                if arg in local_vars and arg not in initialized:
+                    return False
+                if arg in self.services_var and not refresh_service(arg, visiting):
+                    return False
+            visiting.remove(name)
+            service.v[:] = self.calls.s[name](*self.s_args[name])
+            return True
 
         def eval_once(d):
             if d in evaluated:
@@ -1387,12 +1406,9 @@ class Model:
             for param in d.param_list:
                 if isinstance(param, VarService):
                     if param.name in self.calls.s:
-                        inputs = self.calls.s_args[param.name]
-                        missing = set(inputs).intersection(local_vars) - initialized
-                        if missing:
-                            raise ValueError(f'{self.class_name}.{d.name}: service {param.name} '
-                                             f'uses uninitialized variables {sorted(missing)}')
-                        param.v[:] = self.calls.s[param.name](*self.s_args[param.name])
+                        if not refresh_service(param.name):
+                            raise ValueError(f'{self.class_name}.{d.name}: bound service '
+                                             f'{param.name} is not ready')
                     else:
                         refresh_nonseq = True
             if refresh_nonseq:
@@ -1401,12 +1417,19 @@ class Model:
                     raise ValueError(f'{self.class_name}.{d.name}: variable services use '
                                      f'uninitialized variables {sorted(missing)}')
                 self.s_update_var()
+            if getattr(d, 'cache', False) and any(
+                    isinstance(inp, BaseVar) and inp.name in local_vars for inp in d.input_list):
+                # The pass-one check may have cached a value from before the
+                # constrained pass initialized the variable inputs.
+                d._eval = False
             _eval_discrete(d, self.config.allow_adjust,
                            self.config.adjust_lower, self.config.adjust_upper)
             evaluated.add(d)
 
         def eval_from_args(args):
             for arg in args:
+                if arg in self.services_var and not refresh_service(arg):
+                    self._init_unresolved_services.add(arg)
                 d = flag_discretes.get(arg)
                 if d is not None:
                     eval_once(d)
