@@ -1272,9 +1272,9 @@ class Model:
         - **Pass 1** (unconstrained): compute ``v_str`` assignments and
           iterative solves with all discrete flags at their defaults
           (zi=1 = unconstrained).  This gives limiters correct input values.
-        - **Pass 2** (constrained): replay the same sequence but evaluate
-          discrete components first, so limiter flags are set from pass-1
-          values before recomputing.
+        - **Pass 2** (constrained): replay the dependency order.  Evaluate
+          a discrete flag when its initialized inputs are first needed;
+          apply state limiters after assigning the state they may clamp.
         """
 
         # evaluate `ConstService` and `VarService`
@@ -1366,6 +1366,8 @@ class Model:
         # rather than waiting until the Observable's own init_seq entry.
         flag_discretes = {}
         evaluated = set()
+        initialized = set()
+        local_vars = set(self.cache.all_vars) | set(self.observables)
         if eval_discrete:
             for d in self.discrete.values():
                 for flag in d.get_names():
@@ -1374,6 +1376,31 @@ class Model:
         def eval_once(d):
             if d in evaluated:
                 return
+            missing = {inp.name for inp in d.input_list
+                       if isinstance(inp, BaseVar) and inp.name in local_vars} - initialized
+            if missing:
+                raise ValueError(f'{self.class_name}.{d.name}: discrete inputs '
+                                 f'{sorted(missing)} are not initialized')
+            # Some limiter bounds are VarServices of initialized variables.
+            # The initial service update ran before those variables existed.
+            refresh_nonseq = False
+            for param in d.param_list:
+                if isinstance(param, VarService):
+                    if param.name in self.calls.s:
+                        inputs = self.calls.s_args[param.name]
+                        missing = set(inputs).intersection(local_vars) - initialized
+                        if missing:
+                            raise ValueError(f'{self.class_name}.{d.name}: service {param.name} '
+                                             f'uses uninitialized variables {sorted(missing)}')
+                        param.v[:] = self.calls.s[param.name](*self.s_args[param.name])
+                    else:
+                        refresh_nonseq = True
+            if refresh_nonseq:
+                missing = set(self.calls.sns_args).intersection(local_vars) - initialized
+                if missing:
+                    raise ValueError(f'{self.class_name}.{d.name}: variable services use '
+                                     f'uninitialized variables {sorted(missing)}')
+                self.s_update_var()
             _eval_discrete(d, self.config.allow_adjust,
                            self.config.adjust_lower, self.config.adjust_upper)
             evaluated.add(d)
@@ -1388,6 +1415,10 @@ class Model:
             if not eval_discrete:
                 return
             eval_from_args(self.calls.ia_args.get(instance.name, ()))
+
+        def eval_attached(instance):
+            if not eval_discrete:
+                return
             if instance.discrete is not None:
                 dlist = (instance.discrete if isinstance(instance.discrete, (list, tuple, set))
                          else (instance.discrete,))
@@ -1408,11 +1439,13 @@ class Model:
 
                 # Observable: compute from e_str assignment
                 if name in self.observables:
+                    eval_attached(instance)
                     if name in self.calls.ia:
                         instance.v[:] = self.calls.ia[name](*self.ia_args[name])
                         _log_init_debug(debug_flag,
                                         "%s: Observable %s = %s",
                                         self.class_name, name, instance.v)
+                    initialized.add(name)
                     continue
 
                 # v_str assignment
@@ -1459,6 +1492,9 @@ class Model:
                     _log_init_debug(debug_flag,
                                     "%s new values are %s", name, self.__dict__[name].v)
 
+                initialized.add(name)
+                eval_attached(instance)
+
             # --- Multi-variable iterative group ---
             else:
                 debug_flag = sys_debug or (name in self.debug_equations)
@@ -1486,6 +1522,10 @@ class Model:
                                 "\n%s: entering <%s> iterative init",
                                 self.class_name, pprint.pformat(name))
                 self.solve_iter(name, kwargs)
+
+                initialized.update(name)
+                for vv in name:
+                    eval_attached(self.__dict__[vv])
 
                 for vv in name:
                     _log_init_debug(debug_flag,

@@ -704,8 +704,8 @@ from andes.thirdparty.npfunc import *                               # NOQA
 
         Includes discrete flag dependencies: if a variable's ``v_str``
         references a discrete flag (e.g., ``lim_zi``), the discrete
-        component's BaseVar inputs are added as dependencies so that
-        the resolver orders them before the referencing variable.
+        component's BaseVar inputs, including Observables, are added as
+        dependencies so the resolver orders them before the consumer.
 
         Observable variables are included in the dependency graph
         using their ``e_str`` as the init expression.
@@ -715,13 +715,16 @@ from andes.thirdparty.npfunc import *                               # NOQA
         self.v_str_syms = OrderedDict()
         self.v_iter_syms = OrderedDict()
         deps = OrderedDict()
+        init_vars = OrderedDict(self.vars_dict)
+        for name in self.parent.observables:
+            init_vars[name] = self.inputs_dict[name]
 
         # --- build flag_deps: flag_symbol_name → [input var names] ---
         flag_deps = {}
         for disc_name, disc in self.parent.discrete.items():
             dep_var_names = []
             for inp in disc.input_list:
-                if isinstance(inp, BaseVar) and inp.name in self.vars_dict:
+                if isinstance(inp, BaseVar) and inp.name in init_vars:
                     dep_var_names.append(inp.name)
             for flag_name in disc.get_names():
                 flag_deps[flag_name] = dep_var_names
@@ -756,10 +759,10 @@ from andes.thirdparty.npfunc import *                               # NOQA
 
         # --- store deps with discrete flag awareness ---
         for name, expr in self.v_str_syms.items():
-            _store_deps(name, expr, self.vars_dict, deps, flag_deps=flag_deps)
+            _store_deps(name, expr, init_vars, deps, flag_deps=flag_deps)
 
         for name, expr in self.v_iter_syms.items():
-            _store_deps(name, expr, self.vars_dict, deps, flag_deps=flag_deps)
+            _store_deps(name, expr, init_vars, deps, flag_deps=flag_deps)
 
         # store deps for manually added dependent variables
         for name, instance in self.cache.vars_int.items():
@@ -769,6 +772,19 @@ from andes.thirdparty.npfunc import *                               # NOQA
         # resolve dependency
         self.init_seq = resolve_deps(deps)
         self.calls.init_seq = self.init_seq
+
+        # A flag must not be consumed before the variables that determine it.
+        # In particular, an Observable can itself be a discrete input.
+        init_pos = {var: pos for pos, group in enumerate(self.init_seq)
+                    for var in (group if isinstance(group, list) else (group,))}
+        for name, expr in (*self.v_str_syms.items(), *self.v_iter_syms.items()):
+            for symbol in expr.free_symbols:
+                flag = str(symbol)
+                for input_name in flag_deps.get(flag, ()):
+                    if init_pos[input_name] >= init_pos[name]:
+                        raise ValueError(
+                            f'{self.class_name}: {name} uses {flag} before '
+                            f'its input {input_name} is initialized')
 
     def check_v_iter(self):
         """
@@ -783,12 +799,11 @@ from andes.thirdparty.npfunc import *                               # NOQA
             for vi in item:
                 # Observable cannot participate in circular init deps
                 if vi in self.parent.observables:
-                    logger.error(
-                        "%s: Observable '%s' is in a circular init dependency. "
-                        "Observable cannot use v_iter.", self.class_name, vi)
-                    continue
+                    raise ValueError(
+                        f"{self.class_name}: Observable '{vi}' has a circular "
+                        "initialization dependency and cannot use v_iter")
                 if self.cache.all_vars[vi].v_iter is None:
-                    logger.error("%s: v_iter not defined for %s" % (self.class_name, vi))
+                    raise ValueError(f'{self.class_name}: v_iter not defined for {vi}')
 
     def generate_init(self):
         """

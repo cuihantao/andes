@@ -395,6 +395,11 @@ class CodegenManager:
                     ia_name = f'{instance.name}_ia'
                     model.calls.ia[instance.name] = pycode_model.__dict__[ia_name]
 
+            for instance in model.observables.values():
+                if instance.e_str is not None:
+                    ia_name = f'{instance.name}_ia'
+                    model.calls.ia[instance.name] = pycode_model.__dict__[ia_name]
+
             # load initialization: iterative
             for item in model.calls.init_seq:
                 if isinstance(item, list):
